@@ -23,22 +23,43 @@ class Dotenv implements DotenvInterface
      */
     protected array $options = [];
 
+    /**
+     * Values given to putenv() by store(): they are not part of the real environment. Shared by all
+     * the instances, as the environment is.
+     *
+     * @var array<string,string>
+     */
+    private static array $exported = [];
+
     protected const DOUBLE_QUOTE = '"';
     protected const SINGLE_QUOTE = "'";
     protected const TRIPLE_QUOTE_MIN_LEN = 6;
     protected const QUOTED_MIN_LEN = 2;
-
+    protected const UTF8_BOM = "\u{FEFF}";
+    /** What a web server gives as environment variables but is about the request (RFC 3875) */
+    protected const REGEX_REQUEST_KEY = '/^(?:(?:HTTP|REDIRECT|REMOTE|REQUEST|SERVER)_\w*|AUTH_TYPE|CONTENT_LENGTH'
+        . '|CONTENT_TYPE|DOCUMENT_URI|GATEWAY_INTERFACE|PATH_INFO|PATH_TRANSLATED|QUERY_STRING|SCRIPT_NAME)$/Di';
     protected const REGEX_KEY = '[a-zA-Z_][\w]*';
-    protected const REGEX_EXTRACT = '/^\s*(?:export[^\S\r\n]+)?' // optional export keyword
-        . '(?P<key>[a-zA-Z_][\w]*)' // key
-        . '[^\S\r\n]*=[^\S\r\n]*' // equal sign
-        . '(?P<value>(\'\'\'|""")?(?(3)[\s\S]*?(\3)|(\'|")?(?(5).*?(\5)|.*?)))' // value
-        . '[^\S\r\n]*(?:(?<=[\s=\'"])#.*)?$/mi'; // comment: a # at the start of the value or after a space or a quote
+    protected const REGEX_EXTRACT = '/^[ \t]*(?:export[ \t]+)?' // optional export keyword
+        . '(?P<key>[a-zA-Z_]\w*)' // key
+        . '[ \t]*=[ \t]*(?:' // equal sign
+        // quoted value, possibly on several lines, alone on its line or before a comment
+        . '(?P<quoted>\'\'\'(?:[^\']++|\'(?!\'\'))*+\'\'\'|"""(?:[^"]++|"(?!""))*+"""|\'[^\']*+\'|"[^"]*+")'
+        . '[ \t]*(?:#.*)?$|(?P<plain>.*)$)/mi'; // anything else, up to the end of the line
+
+    /** A value which holds its own quote, up to the last one of the line */
+    protected const REGEX_LAST_QUOTE = '/^(["\']).*\1(?=[ \t]*(?:#.*)?$)/D';
+    protected const REGEX_COMMENT = '/(?:^|[ \t])#.*$/D'; // a # at the start of the value or after a space
 
     /**
      * Permit to use putenv()
      */
     public const OPT_UNSAFE = 'unsafe';
+
+    /**
+     * Let store() replace the variables already defined in the real environment
+     */
+    public const OPT_OVERRIDE = 'override';
 
     /**
      * Enable cascading file loading (load and merge multiple files)
@@ -56,6 +77,7 @@ class Dotenv implements DotenvInterface
     /**
      * @param array<string,mixed> $options Options:
      * - OPT_UNSAFE: bool _(false)_ - Permit to use putenv() - _(Not recommended)_
+     * - OPT_OVERRIDE: bool _(false)_ - Let store() replace the variables of the real environment
      * - OPT_CASCADE_FILES: bool _(true)_ - Enable cascading file loading, or stop after first file found
      * - OPT_STRICT_FILES: bool _(false)_ - Throw exception when file is not found
      * @return void
@@ -65,6 +87,7 @@ class Dotenv implements DotenvInterface
     ) {
         $defaultOptions = [
             self::OPT_UNSAFE => false,
+            self::OPT_OVERRIDE => false,
             self::OPT_CASCADE_FILES => true,
             self::OPT_STRICT_FILES => false,
         ];
@@ -79,9 +102,15 @@ class Dotenv implements DotenvInterface
             // Placeholders of a path are resolved here, those of the values in parse().
             $s = $dotenv->interpolate($content);
 
+            if ($s === '') { // realpath('') is the current directory
+                if ($dotenv->options[self::OPT_STRICT_FILES]) {
+                    throw new RuntimeException('File not found: the path is empty');
+                }
+                continue;
+            }
             if ($dotenv->isPotentialFilename($s)) {
                 $realpath = realpath($s);
-                if ($realpath !== false && is_readable($realpath)) {
+                if ($realpath !== false && !is_dir($realpath) && is_readable($realpath)) {
                     // Load the found file
                     $content = file_get_contents($realpath);
 
@@ -137,17 +166,30 @@ class Dotenv implements DotenvInterface
         return preg_replace_callback(
             '/\$\{(' . self::REGEX_KEY . ')}/',
             function (array $matches): string {
-                $env = getenv($matches[1]);
+                $env = $this->getRealEnv($matches[1]);
                 if ($env !== false) {
                     return $env;
                 }
 
-                $superGlobal = $_ENV[$matches[1]] ?? null;
-
+                $superGlobal = $this->isRequestKey($matches[1]) ? null : $_ENV[$matches[1]] ?? null;
                 return is_string($superGlobal) ? $superGlobal : $this->get($matches[1], $matches[0]);
             },
             $string
         ) ?? $string;
+    }
+
+    /**
+     * Reads the real environment. Under CGI and FPM, getenv() also gives the variables of the request
+     * (HTTP_*, SERVER_NAME...): the client must not choose the value of a variable.
+     */
+    protected function getRealEnv(string $key): string|false
+    {
+        return getenv($key, $this->isRequestKey($key));
+    }
+
+    private function isRequestKey(string $key): bool
+    {
+        return preg_match(self::REGEX_REQUEST_KEY, $key) === 1;
     }
 
     protected function stripQuotes(string $value): string
@@ -178,7 +220,7 @@ class Dotenv implements DotenvInterface
     protected function isPotentialFilename(string $path): bool
     {
         // Strings with chars invalid in filenames or with newlines are not filenames
-        if (preg_match('/[<>"|&\n]/', $path)) {
+        if (preg_match('/[<>"|\n\0]/', $path)) {
             return false;
         }
         // Strings matching KEY=VALUE pattern at the start are inline env content, not file paths
@@ -192,34 +234,49 @@ class Dotenv implements DotenvInterface
      * @param string $content
      *
      * @return Dotenv
+     * @throws RuntimeException When the content is not text, or too large for the parser
      */
     protected function parse(string $content): self
     {
-        preg_match_all(
+        if (str_starts_with($content, self::UTF8_BOM)) {
+            $content = substr($content, strlen(self::UTF8_BOM));
+        }
+
+        if (str_contains($content, "\0")) {
+            throw new RuntimeException('Content not readable: a UTF-8 text is expected (UTF-16 or binary given)');
+        }
+
+        $count = preg_match_all(
             self::REGEX_EXTRACT,
             str_replace(["\r\n", "\r"], "\n", $content), // files saved with Windows or old Mac line endings
-            $matches
+            $matches,
+            PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL
         );
+        if ($count === false) {
+            throw new RuntimeException('Content not parsable: ' . preg_last_error_msg());
+        }
 
-        for ($i = 0, $matchesCount = count($matches[0]); $i < $matchesCount; $i++) {
-            $value = $this->stripQuotes($matches['value'][$i]);
+        foreach ($matches as $match) {
+            $raw = $match['quoted'] ?? '';
+            if ($raw === '') {
+                $plain = $match['plain'] ?? '';
+                $raw = preg_match(self::REGEX_LAST_QUOTE, $plain, $quoted) === 1
+                    ? $quoted[0]
+                    : trim((string) preg_replace(self::REGEX_COMMENT, '', $plain));
+            }
+
+            $value = $this->stripQuotes($raw);
 
             // Like in a shell, a single-quoted value is literal.
-            if (!str_starts_with($matches['value'][$i], self::SINGLE_QUOTE)) {
+            if (!str_starts_with($raw, self::SINGLE_QUOTE)) {
                 $value = $this->interpolate($value);
             }
 
-            $this->setValue($matches['key'][$i], $value);
+            $this->setValue($match['key'], $value);
         }
-
-        // TODO: Optimize for large files
-        // $lines = file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        // Maybe using yield ?
-        // foreach ($lines as $line) { }
 
         return $this;
     }
-
 
     public function getValues(): array
     {
@@ -252,7 +309,7 @@ class Dotenv implements DotenvInterface
      */
     protected function setValue(string $key, string $value): self
     {
-        if (!preg_match('/^' . self::REGEX_KEY . '$/', $key)) {
+        if (!preg_match('/^' . self::REGEX_KEY . '$/D', $key)) {
             throw new RuntimeException('Invalid key: ' . $key);
         }
 
@@ -301,10 +358,10 @@ class Dotenv implements DotenvInterface
      */
     protected function unsetEnv(string $key): void
     {
-        $key = trim($key);
         unset($_ENV[$key]);
         if ($this->options[self::OPT_UNSAFE]) {
             putenv($key);
+            unset(self::$exported[$key]);
         }
     }
 
@@ -316,10 +373,19 @@ class Dotenv implements DotenvInterface
      */
     protected function putEnv(string $key, string $value): void
     {
-        $key = trim($key);
+        if (!$this->options[self::OPT_OVERRIDE]) {
+            $env = $this->getRealEnv($key);
+            if ($env !== false && $env !== (self::$exported[$key] ?? null)) {
+                $_ENV[$key] = $env;
+
+                return;
+            }
+        }
+
         $_ENV[$key] = $value;
         if ($this->options[self::OPT_UNSAFE]) {
             putenv("$key=$value");
+            self::$exported[$key] = $value;
         }
     }
 }

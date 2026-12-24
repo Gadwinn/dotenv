@@ -69,7 +69,8 @@ interface DotenvInterface
     public function withoutValue(string $key): DotenvInterface;
 
     /**
-     * Persist environment variables.
+     * Persist environment variables. A variable already defined in the real environment (server,
+     * container, shell) keeps its value, unless told otherwise by the options.
      *
      * @return bool
      */

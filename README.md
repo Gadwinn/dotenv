@@ -95,6 +95,8 @@ DB_URL=mysql://${DB_HOST}/app   # mysql://localhost/app
 TEMPLATE='${DB_HOST}'            # ${DB_HOST}
 ```
 
+Write **secrets in single quotes**: a password holding `${NAME}`, ` #` or a quote at both ends would otherwise be altered.
+
 In file paths:
 
 ```php
@@ -115,6 +117,8 @@ $dotenv->store();
 $_ENV['APP_ENV'];   // now accessible
 getenv('APP_ENV');  // still empty (putenv disabled by default)
 ```
+
+A variable **already defined in the real environment** (server, container, shell) keeps its value: a `.env` file forgotten on a server never replaces the settings of the host. Variables that describe the request (`HTTP_*`, `SERVER_*`, `QUERY_STRING`...) are never taken for it, since the client chooses them. Pass `OPT_OVERRIDE => true` to let the files win. `get()` and `getValues()` always return what the files say.
 
 Enable `putenv()` writing with `OPT_UNSAFE`:
 
@@ -179,7 +183,11 @@ PASSWORD=abc#123 # the first # belongs to the value: abc#123
 # export keyword
 export LEGACY_VAR=value
 
-# Multiline (triple-quoted)
+# Several lines, in any kind of quotes
+BANNER="first line
+second line"
+
+# Triple quotes also accept quotes, and drop the first and last line breaks
 PRIVATE_KEY="""
 -----BEGIN RSA PRIVATE KEY-----
 MIIEo...
@@ -199,6 +207,7 @@ OPTIONAL_VAR=
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `Dotenv::OPT_UNSAFE` | `bool` | `false` | Enable `putenv()` writes on `store()` |
+| `Dotenv::OPT_OVERRIDE` | `bool` | `false` | Let `store()` replace the variables of the real environment |
 | `Dotenv::OPT_CASCADE_FILES` | `bool` | `true` | Merge all matched files; `false` stops after the first |
 | `Dotenv::OPT_STRICT_FILES` | `bool` | `false` | Throw `RuntimeException` on missing file paths |
 
@@ -211,10 +220,10 @@ OPTIONAL_VAR=
 | `has(string $key)` | `bool` | Check existence of a variable |
 | `getValues()` | `array<string,string>` | Return all loaded variables |
 | `withValue(string $key, string $value)` | `DotenvInterface` | Return new instance with an added/overridden variable |
-| `withoutValue(string $key)` | `DotenvInterface` | Return new instance with a variable removed |
+| `withoutValue(string $key)` | `DotenvInterface` | Return new instance with a variable removed, which `store()` also removes from the environment |
 | `store()` | `bool` | Persist all variables to `$_ENV` (and `putenv()` if `OPT_UNSAFE`) |
 
-Files with Windows line endings (CRLF) are supported. Quoted values keep their leading and trailing spaces. Escape sequences (`\n`, `\"`) are not interpreted.
+Files are read as UTF-8, with or without BOM, with Unix or Windows line endings (CRLF); a UTF-16 file throws a `RuntimeException`. Quoted values keep their leading and trailing spaces. Escape sequences (`\n`, `\"`) are not interpreted.
 
 ## Development
 

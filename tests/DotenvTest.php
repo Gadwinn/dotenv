@@ -324,4 +324,122 @@ final class DotenvTest extends TestCase
 
         $this->assertSame('from-env', $dotenv->get('B'));
     }
+
+    public function testStoreNeverReplacesTheRealEnvironment(): void
+    {
+        putenv('DOTENV_T_A=from-server');
+
+        (new Dotenv([Dotenv::OPT_UNSAFE => true]))->load("DOTENV_T_A=from-file\nKEY_TEST=x")->store();
+
+        $this->assertSame('from-server', $_ENV['DOTENV_T_A']);
+        $this->assertSame('from-server', getenv('DOTENV_T_A'));
+        $this->assertSame('x', $_ENV['KEY_TEST']);
+
+        (new Dotenv([Dotenv::OPT_OVERRIDE => true]))->load('DOTENV_T_A=from-file')->store();
+
+        $this->assertSame('from-file', $_ENV['DOTENV_T_A']);
+    }
+
+    public function testStoreUpdatesItsOwnValues(): void
+    {
+        foreach ([false, true] as $unsafe) {
+            $dotenv = (new Dotenv([Dotenv::OPT_UNSAFE => $unsafe]))->load('KEY_TEST=1');
+            $dotenv->store();
+            $dotenv->withValue('KEY_TEST', '2')->store();
+
+            $this->assertSame('2', $_ENV['KEY_TEST']);
+        }
+    }
+
+    public function testQuotedValueMayHoldSeveralLines(): void
+    {
+        $dotenv = (new Dotenv())->load("A=\"line 1\nB=not a key\"\nC='x\ny' # comment\nD=\"alone\nE=e");
+
+        $this->assertSame(
+            ['A' => "line 1\nB=not a key", 'C' => "x\ny", 'D' => '"alone', 'E' => 'e'],
+            $dotenv->getValues()
+        );
+    }
+
+    public function testHashAfterAQuoteInsideAValueIsNotAComment(): void
+    {
+        $dotenv = (new Dotenv())->load("A=ab\"#c\nB=it's#1 # comment\nC=x=#y");
+
+        $this->assertSame(['A' => 'ab"#c', 'B' => "it's#1", 'C' => 'x=#y'], $dotenv->getValues());
+    }
+
+    public function testByteOrderMarkIsIgnored(): void
+    {
+        $this->assertSame(['A' => '1'], (new Dotenv())->load("\u{FEFF}A=1")->getValues());
+    }
+
+    public function testUtf16IsRefused(): void
+    {
+        $this->expectException(RuntimeException::class);
+
+        (new Dotenv())->load("A\0=\x001\0");
+    }
+
+    public function testEmptyArgumentAndDirectoryAreSkipped(): void
+    {
+        $this->assertSame([], (new Dotenv())->load('', __DIR__)->getValues());
+    }
+
+    public function testHugeValueIsReadInFull(): void
+    {
+        $value = str_repeat('x', 3_000_000);
+
+        $this->assertSame($value, (new Dotenv())->load("A=\"\"\"$value\"\"\"")->get('A'));
+    }
+
+    public function testKeyWithATrailingNewlineIsRefused(): void
+    {
+        $this->expectException(RuntimeException::class);
+
+        (new Dotenv())->withValue("KEY\n", 'x');
+    }
+
+    public function testNonAsciiValueBeforeAHash(): void
+    {
+        // The last byte of "\u{E0}" is A0, a horizontal space for a regex without the u modifier
+        $this->assertSame("voil\u{E0}#2024", (new Dotenv())->load("A=voil\u{E0}#2024")->get('A'));
+    }
+
+    public function testAQuotedValueMayHoldItsOwnQuote(): void
+    {
+        $dotenv = (new Dotenv())->load("A=\"a\"b #c\" # comment\nB='it's # in'\nC=\"x\" # say \"hi\"");
+
+        $this->assertSame(['A' => 'a"b #c', 'B' => "it's # in", 'C' => 'x'], $dotenv->getValues());
+    }
+
+    public function testStoreOfAnotherInstanceReplacesTheValue(): void
+    {
+        foreach (['1', '2'] as $value) {
+            (new Dotenv([Dotenv::OPT_UNSAFE => true]))->load("KEY_TEST=$value")->store();
+
+            $this->assertSame($value, getenv('KEY_TEST'));
+            $this->assertSame($value, $_ENV['KEY_TEST']);
+        }
+    }
+
+    public function testTheRequestIsNotTheEnvironment(): void
+    {
+        $_ENV['HTTP_HOST'] = $_ENV['SERVER_NAME'] = 'evil.example';
+
+        try {
+            $dotenv = (new Dotenv())->load("SERVER_NAME=example.com\nA=\${SERVER_NAME}\nB=\${HTTP_HOST}");
+
+            $this->assertSame('example.com', $dotenv->get('A'));
+            $this->assertSame('${HTTP_HOST}', $dotenv->get('B'));
+        } finally {
+            unset($_ENV['HTTP_HOST'], $_ENV['SERVER_NAME']);
+        }
+    }
+
+    public function testEmptyPathIsMissingInStrictMode(): void
+    {
+        $this->expectException(RuntimeException::class);
+
+        (new Dotenv([Dotenv::OPT_STRICT_FILES => true]))->load('');
+    }
 }
